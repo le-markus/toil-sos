@@ -21,6 +21,7 @@ from toil.batchSystems.registry import (
     get_batch_systems,
 )
 from toil.lib.threading import cpu_count
+from toil.statsAndLogging import TRACE
 
 logger = logging.getLogger(__name__)
 
@@ -63,7 +64,9 @@ def set_batchsystem_options(
             # with their setOptions() class methods.
             try:
                 batch_system_type = get_batch_system(name)
-            except ImportError:
+            except ImportError as e:
+                logger.log(TRACE, f"Failed of {name} failed. {e}")
+                print(e)
                 # Skip anything we can't import
                 continue
             # Ask the batch system to tell us all its options.

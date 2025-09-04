@@ -47,6 +47,11 @@ JobTuple = tuple[
 ]
 
 
+class Unset():
+    pass
+UNSET = Unset()
+
+
 class ExceededRetryAttempts(Exception):
     def __init__(self):
         super().__init__("Exceeded retry attempts talking to scheduler.")
@@ -98,13 +103,18 @@ class AbstractGridEngineBatchSystem(BatchSystemCleanupSupport):
             self.waitingJobs: list[JobTuple] = list()
             self.runningJobs = set()
             # TODO: Why do we need a lock for this? We have the GIL.
+            # ASAIK: The Gil only protects single python data structures.
+            # The toil id's are referenced to from multiple variables.
+            # Changing the threading-behaviour might cause problems in child-classes.
+            # Also the GIL might be removed (in part!) in future python releases. 
             self.runningJobsLock = Lock()
             self.batchJobIDs: dict[int, str] = dict()
             self._checkOnJobsCache = None
             self._checkOnJobsTimestamp = None
             self.exception = None
+            self._is_shutting_down = False
 
-        def getBatchSystemID(self, jobID: int) -> str:
+        def getBatchSystemID(self, jobID: int, default: object=UNSET) -> str:
             """
             Get batch system-specific job ID
 
@@ -112,16 +122,44 @@ class AbstractGridEngineBatchSystem(BatchSystemCleanupSupport):
             the batch system job ID
 
             :param jobID: Toil BatchSystem numerical job ID
+            :param default: returned if jobID does not exist
             """
-            if jobID not in self.batchJobIDs:
-                raise RuntimeError("Unknown jobID, could not be converted")
 
-            (job, task) = self.batchJobIDs[jobID]
-            if task is None:
-                return str(job)
-            else:
-                return str(job) + "." + str(task)
+            with self.runningJobsLock:
+                if jobID not in self.batchJobIDs:
+                    if default != UNSET:
+                        return default # type: ignore
 
+                    raise RuntimeError("Unknown jobID, could not be converted")
+
+                (job, task) = self.batchJobIDs[jobID]
+                if task is None:
+                    return str(job)
+                else:
+                    return str(job) + "." + str(task)
+        def getJobID(self, batchJobID, default: object=UNSET) -> str | Unset:
+            """
+            Get toil system-specific job ID
+
+            Note: This is not an efficient fkt. call
+            
+            :param batchJobID: BatchSystem job ID
+            :param default: returned if batchJobID does not exist
+            """
+            with self.runningJobs:
+                for jobID, job in self.batchJobIDs.items():
+                    if job[0] == batchJobID or job[0] + "." + str(job[1]): return jobID
+            return default # type: ignore
+
+        def getToilID(self, batchJobID, default=UNSET):
+
+            for jobID, entry in self.batchJobIDs.items():
+                job, task = entry
+                if str(batchJobID) == str(job) or str(batchJobID) == str(job) + "." + str(task):
+                    return jobID
+            if default != UNSET: return default
+            raise RuntimeError("batchJobID not found")
+        
         def forgetJob(self, jobID: int) -> None:
             """
             Remove jobID passed
@@ -130,7 +168,7 @@ class AbstractGridEngineBatchSystem(BatchSystemCleanupSupport):
             """
             with self.runningJobsLock:
                 self.runningJobs.remove(jobID)
-            del self.batchJobIDs[jobID]
+                del self.batchJobIDs[jobID]
 
         def createJobs(self, newJob: JobTuple) -> bool:
             """
@@ -138,6 +176,7 @@ class AbstractGridEngineBatchSystem(BatchSystemCleanupSupport):
 
             Implementation-specific; called by GridEngineThread.run()
             """
+
             activity = False
             # Load new job id if present:
             if newJob is not None:
@@ -145,7 +184,7 @@ class AbstractGridEngineBatchSystem(BatchSystemCleanupSupport):
             # Launch jobs as necessary:
             while len(self.waitingJobs) > 0 and len(self.runningJobs) < int(
                 self.boss.config.max_jobs
-            ):
+        ):
                 activity = True
                 jobID, cpu, memory, command, jobName, environment, gpus = (
                     self.waitingJobs.pop(0)
@@ -158,6 +197,13 @@ class AbstractGridEngineBatchSystem(BatchSystemCleanupSupport):
                 )
                 logger.debug("Running %r", subLine)
                 batchJobID = self.boss.with_retries(self.submitJob, subLine)
+                # Store dict for mapping Toil job ID to batch job ID
+                # TODO: Note that this currently stores a tuple of (batch system
+                # ID, Task), but the second value is None by default and doesn't
+                # seem to be used
+                
+                self.batchJobIDs[jobID] = (batchJobID, None)
+
                 if self.boss._outbox is not None:
                     # JobID corresponds to the toil version of the jobID, dif from jobstore idea of the id, batchjobid is what we get from slurm
                     self.boss._outbox.publish(
@@ -168,22 +214,21 @@ class AbstractGridEngineBatchSystem(BatchSystemCleanupSupport):
 
                 logger.debug("Submitted job %s", str(batchJobID))
 
-                # Store dict for mapping Toil job ID to batch job ID
-                # TODO: Note that this currently stores a tuple of (batch system
-                # ID, Task), but the second value is None by default and doesn't
-                # seem to be used
-                self.batchJobIDs[jobID] = (batchJobID, None)
-
                 # Add to queue of running jobs
                 with self.runningJobsLock:
                     self.runningJobs.add(jobID)
+                
+                time.sleep(0.1)
 
             return activity
 
         def killJobs(self):
             """
-            Kill any running jobs within thread
+            Kill any running jobs within thread.
+            Also disables the creation of new jobs.
             """
+            self._is_shutting_down = True 
+            
             killList = list()
             while True:
                 try:
@@ -200,7 +245,6 @@ class AbstractGridEngineBatchSystem(BatchSystemCleanupSupport):
             for jobID in list(killList):
                 if jobID in self.runningJobs:
                     logger.debug("Killing job: %s", jobID)
-
                     # this call should be implementation-specific, all other
                     # code is redundant w/ other implementations
                     self.killJob(jobID)
@@ -213,7 +257,13 @@ class AbstractGridEngineBatchSystem(BatchSystemCleanupSupport):
             # Wait to confirm the kill
             while killList:
                 for jobID in list(killList):
-                    batchJobID = self.getBatchSystemID(jobID)
+                    # A job might terminate on its own and removed from the lookup before
+                    # can kill it. - We skip those
+                    batchJobID = self.getBatchSystemID(jobID, default=None)
+                    if batchJobID == None:
+                        killList.remove(jobID)
+                        continue
+
                     exit_code = self.boss.with_retries(self.getJobExitCode, batchJobID)
                     if exit_code is not None:
                         logger.debug("Adding jobID %s to killedJobsQueue", jobID)
@@ -244,6 +294,7 @@ class AbstractGridEngineBatchSystem(BatchSystemCleanupSupport):
 
             activity = False
             running_job_list = list(self.runningJobs)
+
             batch_job_id_list = [self.getBatchSystemID(j) for j in running_job_list]
             if batch_job_id_list:
                 # Get the statuses as a batch
@@ -433,6 +484,8 @@ class AbstractGridEngineBatchSystem(BatchSystemCleanupSupport):
         self.killQueue = Queue()
         self.killedJobsQueue = Queue()
         # get the associated thread class here
+        self._getRunningBatchJobIDsTimestamp = None
+        self._getRunningBatchJobIDsCache = {}
         self.background_thread = self.GridEngineThread(
             self.newJobsQueue,
             self.updatedJobsQueue,
@@ -441,8 +494,7 @@ class AbstractGridEngineBatchSystem(BatchSystemCleanupSupport):
             self,
         )
         self.background_thread.start()
-        self._getRunningBatchJobIDsTimestamp = None
-        self._getRunningBatchJobIDsCache = {}
+
 
     @classmethod
     def supportsAutoDeployment(cls):
@@ -625,6 +677,7 @@ class AbstractGridEngineBatchSystem(BatchSystemCleanupSupport):
         Call operation with args and kwargs. If one of the calls to a
         command fails, sleep and try again.
         """
+
         for attempt in old_retry(
             # Don't retry more often than the state polling wait.
             delays=[
@@ -636,6 +689,7 @@ class AbstractGridEngineBatchSystem(BatchSystemCleanupSupport):
             with attempt:
                 try:
                     return operation(*args, **kwargs)
+                    
                 except CalledProcessErrorStderr as err:
                     logger.error(
                         "Errored operation %s, code %d: %s",
